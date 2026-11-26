@@ -1,0 +1,39 @@
+[project]
+name = "fake-mysql-tests"
+version = "0.1.0"
+description = "Proof of Concept demonstrating in-memory MySQL integration tests with mysql-mimic and sqlglot"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "pymysql",
+]
+
+[dependency-groups]
+dev = [
+    "mysql-mimic",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+    "sqlglot",
+    "ty",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
