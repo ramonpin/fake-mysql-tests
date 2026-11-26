@@ -201,19 +201,7 @@ class InMemoryMySQLSession(Session):
             raise MysqlError("Invalid CREATE TABLE definition", code=ErrorCode.PARSE_ERROR)
 
         db_name, table_name = self._resolve_db_and_table(schema_expr.this)
-        columns: dict[str, str] = {}
-        auto_increment_col: str | None = None
-
-        for col_def in schema_expr.expressions:
-            if not isinstance(col_def, exp.ColumnDef):
-                continue
-            col_name = col_def.name.lower()
-            col_type = self._normalize_column_type(col_def.kind)
-            columns[col_name] = col_type
-
-            for constraint in col_def.constraints:
-                if isinstance(constraint.kind, exp.AutoIncrementColumnConstraint):
-                    auto_increment_col = col_name
+        columns, auto_increment_col = self._parse_column_definitions(schema_expr)
 
         self._store.create_table(
             db_name,
@@ -222,6 +210,25 @@ class InMemoryMySQLSession(Session):
             auto_increment_col=auto_increment_col,
             if_not_exists=if_not_exists,
         )
+
+    def _parse_column_definitions(
+        self,
+        schema_expr: exp.Schema,
+    ) -> tuple[dict[str, str], str | None]:
+        columns: dict[str, str] = {}
+        auto_increment_col: str | None = None
+
+        for col_def in schema_expr.expressions:
+            if not isinstance(col_def, exp.ColumnDef):
+                continue
+            col_name = col_def.name.lower()
+            columns[col_name] = self._normalize_column_type(col_def.kind)
+
+            for constraint in col_def.constraints:
+                if isinstance(constraint.kind, exp.AutoIncrementColumnConstraint):
+                    auto_increment_col = col_name
+
+        return columns, auto_increment_col
 
     def _handle_drop(self, expression: exp.Drop) -> None:
         kind = (expression.args.get("kind") or "").upper()
@@ -263,35 +270,46 @@ class InMemoryMySQLSession(Session):
             )
 
         for value_tuple in values_expr.expressions:
-            if not isinstance(value_tuple, exp.Tuple):
-                raise MysqlError("Invalid VALUES tuple", code=ErrorCode.PARSE_ERROR)
-            if len(value_tuple.expressions) != len(target_cols):
-                raise MysqlError(
-                    "Column count doesn't match value count",
-                    code=ErrorCode.PARSE_ERROR,
-                )
-
-            row: dict[str, Any] = {col: None for col in table.columns}
-            for col_name, val_expr in zip(target_cols, value_tuple.expressions, strict=True):
-                if col_name not in table.columns:
-                    raise MysqlError(
-                        f"Unknown column '{col_name}' in 'field list'",
-                        code=ErrorCode.UNKNOWN_ERROR,
-                    )
-                row[col_name] = self._eval_literal(val_expr)
-
-            auto_col = table.auto_increment_col
-            if auto_col is not None:
-                if row[auto_col] is None:
-                    row[auto_col] = table.next_auto_increment
-                    table.next_auto_increment += 1
-                else:
-                    assigned = int(row[auto_col])
-                    row[auto_col] = assigned
-                    if assigned >= table.next_auto_increment:
-                        table.next_auto_increment = assigned + 1
-
+            row = self._build_insert_row(table, target_cols, value_tuple)
+            self._apply_auto_increment(table, row)
             table.rows.append(row)
+
+    def _build_insert_row(
+        self,
+        table: TableState,
+        target_cols: list[str],
+        value_tuple: exp.Expression,
+    ) -> dict[str, Any]:
+        if not isinstance(value_tuple, exp.Tuple):
+            raise MysqlError("Invalid VALUES tuple", code=ErrorCode.PARSE_ERROR)
+        if len(value_tuple.expressions) != len(target_cols):
+            raise MysqlError(
+                "Column count doesn't match value count",
+                code=ErrorCode.PARSE_ERROR,
+            )
+
+        row: dict[str, Any] = {col: None for col in table.columns}
+        for col_name, val_expr in zip(target_cols, value_tuple.expressions, strict=True):
+            if col_name not in table.columns:
+                raise MysqlError(
+                    f"Unknown column '{col_name}' in 'field list'",
+                    code=ErrorCode.UNKNOWN_ERROR,
+                )
+            row[col_name] = self._eval_literal(val_expr)
+        return row
+
+    @staticmethod
+    def _apply_auto_increment(table: TableState, row: dict[str, Any]) -> None:
+        auto_col = table.auto_increment_col
+        if auto_col is None:
+            return
+        if row[auto_col] is None:
+            row[auto_col] = table.next_auto_increment
+            table.next_auto_increment += 1
+            return
+        assigned = int(row[auto_col])
+        row[auto_col] = assigned
+        table.next_auto_increment = max(table.next_auto_increment, assigned + 1)
 
     def _handle_update(self, expression: exp.Update) -> None:
         table_expr = expression.this
@@ -306,6 +324,18 @@ class InMemoryMySQLSession(Session):
             table_alias=table_expr.alias or None,
         )
 
+        assignments = self._parse_update_assignments(expression, table)
+
+        for idx in matching_indices:
+            row = table.rows[idx]
+            for col_name, value_expr in assignments:
+                row[col_name] = self._eval_row_expression(value_expr, row)
+
+    @staticmethod
+    def _parse_update_assignments(
+        expression: exp.Update,
+        table: TableState,
+    ) -> list[tuple[str, exp.Expression]]:
         assignments: list[tuple[str, exp.Expression]] = []
         for assignment in expression.expressions:
             if not isinstance(assignment, exp.EQ) or not isinstance(assignment.this, exp.Column):
@@ -317,11 +347,7 @@ class InMemoryMySQLSession(Session):
                     code=ErrorCode.UNKNOWN_ERROR,
                 )
             assignments.append((col_name, assignment.expression))
-
-        for idx in matching_indices:
-            row = table.rows[idx]
-            for col_name, value_expr in assignments:
-                row[col_name] = self._eval_row_expression(value_expr, row)
+        return assignments
 
     def _handle_delete(self, expression: exp.Delete) -> None:
         table_expr = expression.this
